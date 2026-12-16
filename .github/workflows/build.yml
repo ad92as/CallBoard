@@ -1,0 +1,200 @@
+name: Build CallBoard IPA
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build.yml'
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - name: Prepare project
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > CallBoard.swift <<'SWIFT_SOURCE'
+          import SwiftUI
+          import Combine
+          import AVFoundation
+          import UniformTypeIdentifiers
+
+          @main
+          struct CallBoardApp: App {
+              var body: some Scene { WindowGroup { BoardView() } }
+          }
+
+          @MainActor
+          final class BoardModel: ObservableObject {
+              @Published var files: [URL] = []
+              @Published var selected: URL?
+              @Published var loop = true
+              @Published var volume = 0.65
+              @Published var playing = false
+              @Published var injection = false
+              @Published var available = false
+              @Published var message = "Importez un audio pour commencer."
+              private var player: AVAudioPlayer?
+              private let session = AVAudioSession.sharedInstance()
+              private var folder: URL { FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Sounds", isDirectory: true) }
+
+              init() { reload(); updateAvailability() }
+              func reload() {
+                  do {
+                      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                      files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil, options: .skipsHiddenFiles).sorted { $0.lastPathComponent < $1.lastPathComponent }
+                      if selected == nil || !files.contains(selected!) { selected = files.first }
+                  } catch { message = error.localizedDescription }
+              }
+              func add(_ result: Result<[URL], Error>) {
+                  do {
+                      for source in try result.get() {
+                          let accessed = source.startAccessingSecurityScopedResource()
+                          defer { if accessed { source.stopAccessingSecurityScopedResource() } }
+                          var target = folder.appendingPathComponent(source.lastPathComponent)
+                          if FileManager.default.fileExists(atPath: target.path) {
+                              target = folder.appendingPathComponent(String(UUID().uuidString.prefix(8)) + "-" + source.lastPathComponent)
+                          }
+                          // Reject files that AVAudioPlayer cannot decode.
+                          _ = try AVAudioPlayer(contentsOf: source)
+                          try FileManager.default.copyItem(at: source, to: target)
+                          selected = target
+                      }
+                      reload(); message = "Audio importé."
+                  } catch { message = "Import : \(error.localizedDescription)" }
+              }
+              func updateAvailability() {
+                  available = session.isMicrophoneInjectionAvailable
+                  if injection && !available && playing { stop() }
+              }
+              func enable() async {
+                  let permission = await AVAudioApplication.requestMicrophoneInjectionPermission()
+                  guard permission == .granted else {
+                      message = "Autorisez Ajouter de l’audio aux appels dans Réglages > Accessibilité > Audio et visuel."
+                      return
+                  }
+                  do {
+                      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                      try session.setPreferredMicrophoneInjectionMode(.spokenAudio)
+                      injection = true
+                      updateAvailability()
+                      message = available ? "Injection demandée. Vérifiez avec votre interlocuteur." : "Injection autorisée. Lancez un appel compatible."
+                  } catch { message = "Audio appel : \(error.localizedDescription)" }
+              }
+              func disable() {
+                  stop()
+                  do { try session.setPreferredMicrophoneInjectionMode(.none); injection = false; message = "Diffusion vers l’appel désactivée." }
+                  catch { message = error.localizedDescription }
+              }
+              func play() {
+                  guard let selected else { message = "Importez et choisissez un audio."; return }
+                  if injection && !session.isMicrophoneInjectionAvailable { message = "Aucun appel compatible détecté. Désactivez l’injection pour écouter localement."; return }
+                  do {
+                      stop()
+                      try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                      try session.setPreferredMicrophoneInjectionMode(injection ? .spokenAudio : .none)
+                      try session.setActive(true)
+                      let newPlayer = try AVAudioPlayer(contentsOf: selected)
+                      newPlayer.numberOfLoops = loop ? -1 : 0
+                      newPlayer.volume = Float(volume)
+                      player = newPlayer
+                      playing = newPlayer.play()
+                      message = playing ? (injection ? "Lecture : vérifiez que le correspondant entend le son." : "Écoute locale uniquement.") : "Impossible de démarrer la lecture."
+                  } catch { message = "Lecture : \(error.localizedDescription)"; playing = false }
+              }
+              func stop() { player?.stop(); player = nil; playing = false }
+              func tick() { if playing && player?.isPlaying != true { playing = false }; updateAvailability() }
+              func updateVolume() { player?.volume = Float(volume) }
+              func updateLoop() { player?.numberOfLoops = loop ? -1 : 0 }
+              func remove(_ url: URL) {
+                  if selected == url { stop() }
+                  do { try FileManager.default.removeItem(at: url); reload() } catch { message = error.localizedDescription }
+              }
+          }
+
+          struct BoardView: View {
+              @StateObject private var model = BoardModel()
+              @State private var importing = false
+              private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+              var body: some View {
+                  NavigationStack {
+                      List {
+                          Section("Diffusion") {
+                              Label(model.available ? "Appel compatible détecté" : "Aucun appel compatible détecté", systemImage: model.available ? "phone.fill" : "phone.down")
+                              Button(model.injection ? "Désactiver l’injection" : "Autoriser et activer l’injection") {
+                                  if model.injection { model.disable() } else { Task { await model.enable() } }
+                              }
+                              Text("Le micro de l’appel reste actif. Le bouton Silence d’iOS coupe également l’audio ajouté.").font(.footnote).foregroundStyle(.secondary)
+                          }
+                          Section("Lecture") {
+                              Button { if model.playing { model.stop() } else { model.play() } } label: {
+                                  Label(model.playing ? "Arrêter" : "Lire le son sélectionné", systemImage: model.playing ? "stop.fill" : "play.fill").frame(maxWidth: .infinity, alignment: .center)
+                              }.buttonStyle(.borderedProminent).disabled(model.selected == nil)
+                              Toggle("Lecture en boucle", isOn: $model.loop).onChange(of: model.loop) { _, _ in model.updateLoop() }
+                              HStack { Image(systemName: "speaker.fill"); Slider(value: $model.volume, in: 0...1); Image(systemName: "speaker.wave.3.fill") }.onChange(of: model.volume) { _, _ in model.updateVolume() }
+                              Text(model.message).font(.footnote).foregroundStyle(.secondary)
+                          }
+                          Section("Mes sons") {
+                              Button { importing = true } label: { Label("Importer MP3, WAV, M4A…", systemImage: "plus.circle") }
+                              ForEach(model.files, id: \.self) { url in
+                                  Button { model.stop(); model.selected = url } label: {
+                                      HStack { Text(url.lastPathComponent); Spacer(); if model.selected == url { Image(systemName: "checkmark.circle.fill") } }
+                                  }.swipeActions { Button(role: .destructive) { model.remove(url) } label: { Label("Supprimer", systemImage: "trash") } }
+                              }
+                          }
+                      }
+                      .navigationTitle("CallBoard")
+                      .fileImporter(isPresented: $importing, allowedContentTypes: [.audio], allowsMultipleSelection: true) { model.add($0) }
+                      .onReceive(timer) { _ in model.tick() }
+                  }
+              }
+          }
+          SWIFT_SOURCE
+          cat > project.yml <<'PROJECT_SPEC'
+          name: CallBoard
+          options:
+            deploymentTarget:
+              iOS: '18.2'
+          settings:
+            base:
+              SWIFT_VERSION: '5.0'
+              CODE_SIGNING_ALLOWED: 'NO'
+          targets:
+            CallBoard:
+              type: application
+              platform: iOS
+              sources:
+                - CallBoard.swift
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: org.callboard.personal
+                  TARGETED_DEVICE_FAMILY: '1'
+                  GENERATE_INFOPLIST_FILE: 'NO'
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: CallBoard
+                  CFBundleShortVersionString: '0.1.0'
+                  CFBundleVersion: '1'
+                  UILaunchScreen: {}
+                  UIBackgroundModes: [audio]
+                  NSMicrophoneInjectionUsageDescription: CallBoard ajoute les sons que vous sélectionnez à vos appels, avec votre autorisation.
+          PROJECT_SPEC
+          brew install xcodegen
+          xcodegen generate
+      - name: Compile unsigned iPhone app
+        run: |
+          set -euo pipefail
+          xcodebuild -project CallBoard.xcodeproj -scheme CallBoard -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/CallBoard.app Payload/
+          zip -qr CallBoard.ipa Payload
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CallBoard-IPA
+          path: CallBoard.ipa
+          if-no-files-found: error
+          retention-days: 7
